@@ -24,7 +24,7 @@ Arguments: `$ARGUMENTS`
 | `test-runner` | helper | haiku | low |
 
 `run`: follows the run's model or effort. Anything else is pinned: spawn that type with no `model` or `effort`, so its agent file decides. Starting a run with a model or effort changes only `run` types.
-`helper` types are spawned only by you, never assigned by the planner.
+`helper` types are spawned only by you, never assigned by the planner. If the user asks you to push, spawn `git-preflight` (no `model` or `effort`) before `git push`, and stop if it returns `BLOCKED`.
 
 ## 1. Validate
 
@@ -123,7 +123,7 @@ Tasks:
   Interfaces: <pinned names, signatures, formats>
 ```
 
-Spawn with the Agent tool, in the background: `subagent_type` = the tier, `model` and `effort` = the chosen values. Spawn one worker first, then the rest together in your next message, so they reuse its cached context. Set spawned tasks to `working`.
+Spawn with the Agent tool, in the background: `subagent_type` = the tier, `model` and `effort` = the chosen values for `run` types; pinned types get neither. Spawn one worker first, then the rest together in your next message, so they reuse its cached context. Set spawned tasks to `working`.
 
 ## 7. Roster and dashboard
 
@@ -171,7 +171,7 @@ FIX <task-id> (round n/3)
 When every worker task is `done` or `failed`:
 
 - Add the pinned lines of `done` tasks to the hub files and set those rows to `done`. Failed tasks add no lines.
-- Spawn `test-runner` (Agent tool, no `model` or `effort`) with the brief `Project root: <root>. Run the full test suite, plus build and lint where they exist.`, adding `Commands: ...` if you know them, and end your turn; its report wakes you. Read only its report. If it reports `NO TESTS FOUND` and you know the commands, or the agent type is missing, run them yourself. If its report has no `**Result:**` line, run the checks yourself.
+- Spawn `test-runner` (Agent tool, in the background, no `model` or `effort`) with the brief `Project root: <root>. Run the full test suite, plus build and lint where they exist.`, adding `Commands: <cmd>; <cmd>` if you know them (wrap a command that contains `;`, `&&` or `|` in `bash -c '...'`), and end your turn; its report wakes you. Read only its report. If the spawn fails with an unknown agent type, run the checks yourself. If it reports `NO TESTS FOUND` and you know the commands, run them yourself; if you know none, list it under "Unverified or left". If its report has no `**Result:**` line, run the checks yourself. Each failure in a `FAIL` report is a problem to route as in the FIX bullet below (FIX to its owner, or fix it yourself); after any fix, run the checks again with `test-runner`.
 - Read all changes with `python3 "$B/swarm-run.py" diff <run>` for parts that don't fit together, bugs, error handling, code quality and security (input handling, secrets, injection, permissions). Read files marked NOT SHOWN directly.
 - A problem inside one worker's files: a FIX report to that worker. A problem spanning several workers' files: fix it yourself if it is a few lines; otherwise spawn one fixer worker (`swarm-worker` unless it needs web or MCP tools; same model and effort) that owns those files, and add it to `<run>/roster.md`. Its changes are not in the snapshot: read them with `git diff`.
 - Repeat until clean, at most 3 rounds.
@@ -192,7 +192,7 @@ Then run `python3 "$B/swarm-run.py" clean <run>`. It deletes the run folder, or 
 
 ## Stopping
 
-If the user says stop: TaskStop every running worker, mark open tasks `stopped`, and report what finished, with the cost table (or, if `swarm-run.py cost` failed, a one-line note saying so), in chat and in `<run>/report.md`. Do not run `clean`: `<run>/snapshot/` holds the owned files as they were before the run, so the user can restore them. End with the run folder's path and say it stays until they delete it.
+If the user says stop: TaskStop every running worker and helper, mark open tasks `stopped`, and report what finished, with the cost table (or, if `swarm-run.py cost` failed, a one-line note saying so), in chat and in `<run>/report.md`. Do not run `clean`: `<run>/snapshot/` holds the owned files as they were before the run, so the user can restore them. End with the run folder's path and say it stays until they delete it.
 
 ## Keep it cheap
 

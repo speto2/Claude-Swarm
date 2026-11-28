@@ -48,11 +48,12 @@ From the root of this repository:
 ```bash
 mkdir -p ~/.claude/skills ~/.claude/agents
 for p in skills/swarm agents/*.md; do
+  [ -e "$p" ] || { echo "missing: $p, run this from the repository root"; continue; }
   if [ -e ~/.claude/"$p" ] || [ -L ~/.claude/"$p" ]; then echo "exists, skipped: ~/.claude/$p"; else ln -s "$PWD/$p" ~/.claude/"$p"; fi
 done
 ```
 
-The loop skips and reports any link path that already exists, a dangling link included, so it never nests a link inside an existing folder or overwrites anything; running it again changes nothing. If you already have your own `~/.claude/agents/git-preflight.md`, the loop skips it; compare it with `agents/git-preflight.md`, then move yours away and rerun to use the packaged one. To reinstall, run the uninstall loop first (see Uninstall). The links point into the repository, so keep it where you installed it from. To update, pull the new version and rerun the loop: it links any new agents and skips existing links.
+Run from any other folder, the loop prints "missing" for each path and creates no links. The loop skips and reports any link path that already exists, a dangling link included, so it never nests a link inside an existing folder or overwrites anything; running it again changes nothing. If you already have your own `~/.claude/agents/git-preflight.md`, the loop skips it; compare it with `agents/git-preflight.md`, then move yours away and rerun to use the packaged one. To reinstall, run the uninstall loop first (see Uninstall). The links point into the repository, so keep it where you installed it from. To update, pull the new version and rerun the loop: it links any new agents and skips existing links.
 
 Start a new Claude Code session afterwards: agent definitions are loaded when a session starts.
 
@@ -99,7 +100,7 @@ Helpers the overseer runs itself:
 - `git-preflight` (haiku, medium): checks git and GitHub auth before a push. When a merged branch's upstream is gone and the tree is clean, it switches to the default branch and deletes the merged branch (in a linked worktree it reports instead of switching).
 - `test-runner` (haiku, low): runs the tests, build and lint for the final review and returns only failures.
 
-Helpers keep their own model even when the run is started with another model.
+Helpers keep their own model and effort even when the run is started with different ones.
 
 Worker types are guidance on cost and scope, not a security boundary. In auto mode every worker can run shell commands without approval. The file-ownership and no-commit rules are instructions, not enforced limits. A worker that reads hostile text, such as a file or a fetched page, could be steered. Run `/swarm` only in repositories whose content you trust.
 
@@ -128,7 +129,7 @@ From the repository root (`~/Claude-Swarm` if you installed with the Claude Code
 
 ```bash
 for p in skills/swarm agents/*.md; do
-  [ "$(readlink ~/.claude/"$p")" = "$PWD/$p" ] && rm ~/.claude/"$p"
+  if [ "$(readlink ~/.claude/"$p")" = "$PWD/$p" ]; then rm ~/.claude/"$p"; fi
 done
 ```
 

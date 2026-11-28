@@ -1,5 +1,9 @@
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -22,6 +26,17 @@ def split(path):
     return front.splitlines(), body
 
 
+def frontmatter(name):
+    """Return the frontmatter of agents/<name> as a dict; a line without ':' raises ValueError naming file and line."""
+    fm = {}
+    for i, line in enumerate(split(name)[0], 2):  # line 1 of the file is the opening ---
+        if ":" not in line:
+            raise ValueError("%s line %d: no ':' in %r" % (name, i, line))
+        k, v = line.split(":", 1)
+        fm[k.strip()] = v.strip()
+    return fm
+
+
 class AgentsTest(unittest.TestCase):
     def test_tools_lines(self):
         expect = {
@@ -40,11 +55,9 @@ class AgentsTest(unittest.TestCase):
 
     def test_frontmatter_keys_and_name(self):
         for name in ("swarm-worker", "swarm-worker-web"):
-            front, _ = split(name + ".md")
-            keys = [l.split(":", 1)[0] for l in front]
-            self.assertEqual(keys, ["name", "description", "tools", "model"], name)
-            self.assertEqual(front[0], "name: " + name)
-            fm = dict(l.split(":", 1) for l in front)
+            fm = frontmatter(name + ".md")
+            self.assertEqual(list(fm), ["name", "description", "tools", "model"], name)
+            self.assertEqual(fm["name"], name)
             self.assertTrue(fm["description"].strip(), name + " description empty")
             self.assertIn(fm["model"].strip(), MODELS, name)
 
@@ -109,7 +122,7 @@ class SkillTest(unittest.TestCase):
 class PreflightTest(unittest.TestCase):
     def setUp(self):
         self.front, self.body = split("git-preflight.md")
-        self.fm = {k.strip(): v.strip() for k, v in (l.split(":", 1) for l in self.front)}
+        self.fm = frontmatter("git-preflight.md")
 
     def test_frontmatter(self):
         self.assertEqual(set(self.fm), {"name", "description", "tools", "model", "effort"})
@@ -126,7 +139,40 @@ class PreflightTest(unittest.TestCase):
 
     def test_upstream_remote(self):
         self.assertIn("@{u}", self.body)
-        self.assertNotIn("git remote get-url origin", self.body)
+        self.assertIn('git config "branch.$(git branch --show-current).remote"', self.body)
+        self.assertIn("ambiguous remote", self.body)
+        self.assertIn("git remote get-url --push", self.body)
+        self.assertIn("the text after `://` and any `user@`", self.body)
+        for s in ("the part before the first", "GitHub remotes only", "git remote get-url origin"):
+            self.assertNotIn(s, self.body)
+
+    def test_ssh_and_branch_state(self):
+        for s in ("timeout 20 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1",
+                  "124", "ssh timed out (an agent may be waiting for a passphrase)",
+                  "ssh -G github.com | grep -i '^identityagent'",
+                  "Could not resolve hostname", "Host key verification failed", "Permission denied",
+                  "behind upstream by N; pull before pushing", "diverged from upstream", "git pull --rebase",
+                  "Never change the working tree or local branches when the working tree is dirty; `git fetch` is allowed.",
+                  "except the HEAL in step 5"):
+            self.assertIn(s, self.body)
+
+    def test_remote_with_slash_is_read_from_config(self):
+        # bug 2: a remote named "team/fork" must come back whole, not cut at the first "/"
+        cmd = re.search(r'`(git config "branch\.\$\(git branch --show-current\)\.remote")`', self.body).group(1)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, bare = os.path.join(tmp, "repo"), os.path.join(tmp, "bare.git")
+            def git(*a, cwd=repo):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, env=env,
+                                      check=True, capture_output=True, text=True)
+            os.mkdir(repo)
+            git("init", "-q", "--bare", bare, cwd=tmp)
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "x")
+            git("remote", "add", "team/fork", bare)
+            git("push", "-q", "-u", "team/fork", "main")
+            out = subprocess.run(["bash", "-c", cmd], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(out.stdout.strip(), "team/fork", out.stderr)
 
     def test_https_and_other_hosts(self):
         self.assertIn("gh auth status", self.body)
@@ -138,11 +184,29 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("linked worktree", self.body)
         self.assertIn("upstream gone in a linked worktree", self.body)
 
+    def test_detached_head(self):
+        self.assertIn("prints nothing (detached HEAD), skip the `git config` lookup", self.body)
+
+    def test_check4_order_and_fetch(self):
+        c4 = self.body.split("\n4. ", 1)[1].split("\n5. ", 1)[0]
+        net = next(l for l in c4.splitlines() if "Could not resolve hostname" in l)
+        self.assertNotIn("curl", net)  # a curl failure must not mask host-key or permission errors
+        self.assertIn("also when curl fails or prints nothing", c4)
+        perm = c4.split('"Permission denied"', 1)[1]
+        self.assertIn("configured IdentityAgent", perm)
+        self.assertLess(perm.index("other than `$SSH_AUTH_SOCK`"), perm.index("The agent has no identities"))
+        for s in ('GIT_TERMINAL_PROMPT=0 git fetch --prune -- "<remote>"', "GIT_TERMINAL_PROMPT=0 git pull --ff-only"):
+            self.assertIn(s, self.body)
+
+
+TEMPLATE = ('`cd "<root>" && d=$(mktemp -d) && { <command>; } > "$d/1.log" 2>&1; '
+            'echo "exit $?; log $d/1.log"`')
+
 
 class TestRunnerTest(unittest.TestCase):
     def setUp(self):
         self.front, self.body = split("test-runner.md")
-        self.fm = {k.strip(): v.strip() for k, v in (l.split(":", 1) for l in self.front)}
+        self.fm = frontmatter("test-runner.md")
 
     def test_frontmatter(self):
         self.assertEqual(set(self.fm), {"name", "description", "tools", "model", "effort"})
@@ -158,6 +222,45 @@ class TestRunnerTest(unittest.TestCase):
         for s in ("never install", "mktemp", "40 lines", "and N more", "File \"", "600000"):
             self.assertIn(s, self.body)
 
+    def test_pinned_wording(self):
+        for s in ("the text between `Project root: ` and `. Run`", "split it on `; ` outside quotes", "`/1.log`",
+                  "`cd`, `mktemp`, `echo`, `grep`, `tail`, `head`",
+                  "the Bash tool's `timeout` parameter to 600000", "`<cmd> — timed out`",
+                  "`[tool.pytest`", "`pytest.ini`", "`tox.ini` with a `[pytest]` section", "`python3 -m pytest`",
+                  "grep -v -E '( \\.\\.\\. ok| PASSED)$'", TEMPLATE):
+            self.assertIn(s, self.body)
+        self.assertNotIn("cd <root>", self.body)
+        self.assertNotIn("with that period dropped", self.body)
+
+    def test_report_source_and_log_reading(self):
+        self.assertIn("**Commands:** (source: <source>)", self.body.split("### Report", 1)[1])
+        self.assertIn('tail -n 20 "<log>"', self.body)
+        self.assertNotIn(" <log>", self.body)  # every log path quoted
+        pat = re.search(r"grep -v -E '([^']*)'", self.body).group(1)
+        out = subprocess.run(["grep", "-v", "-E", pat], capture_output=True, text=True,
+                             input="test_assert_x ... ok\ntests/t.py::test_Error PASSED\nFAIL: x\n")
+        self.assertEqual(out.stdout, "FAIL: x\n")
+
+    def run_template(self, command):
+        # bug 1: the step-3 template must run as one Bash call, in a root with a space, and print the log path
+        m = re.search(r'`(cd "<root>" && d=\$\(mktemp -d\)[^`]*)`', self.body)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory(prefix="a root ") as root:
+            script = m.group(1).replace("<root>", root).replace("<command>", command)
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            return out.stdout.strip()
+
+    def test_template_runs(self):
+        for command, code in (("true", 0), ("false", 1)):
+            out = self.run_template(command)
+            m = re.fullmatch(r"exit %d; log (/.+/1\.log)" % code, out)
+            try:
+                self.assertIsNotNone(m, out)
+                self.assertTrue(os.path.isfile(m.group(1)), out)
+            finally:
+                if m:
+                    shutil.rmtree(os.path.dirname(m.group(1)), ignore_errors=True)
+
 
 class WorkerTypesTest(unittest.TestCase):
     def rows(self):
@@ -171,12 +274,13 @@ class WorkerTypesTest(unittest.TestCase):
             self.assertEqual(len(r), 4, r); self.assertIn(r[1], {"worker", "helper"}, r)
 
     def test_pinned_rows_match_frontmatter(self):
-        for name, kind, model, effort in self.rows():
+        for name, _, model, effort in self.rows():
             path = AGENTS / (name + ".md")
             if name == "general-purpose":
                 continue
-            fm = dict((k.strip(), v.strip()) for k, v in (l.split(":", 1) for l in split(path.name)[0]))
+            fm = frontmatter(path.name)
             if model == "run":
+                self.assertEqual(effort, "run", name)
                 self.assertNotIn("effort", fm, name)
             else:
                 self.assertEqual((fm["model"], fm.get("effort")), (model, effort), name)
@@ -191,11 +295,65 @@ class WorkerTypesTest(unittest.TestCase):
         final = body.split("## 9. Final review", 1)[1].split("## 10.", 1)[0]
         self.assertIn("`test-runner`", final)
         self.assertIn("no `model` or `effort`", final)
+        types = body.split("## Worker types", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("spawn `git-preflight` (no `model` or `effort`) before `git push`, and stop if it returns `BLOCKED`", types)
+
+    def test_test_runner_spawn_rules(self):
+        text = read(SKILL_DIR / "SKILL.md")
+        for s in ("in the background", "Commands: <cmd>; <cmd>", "bash -c '...'",
+                  "the spawn fails with an unknown agent type", "run the checks again with `test-runner`",
+                  "Unverified or left", "pinned types get neither",
+                  "TaskStop every running worker and helper"):
+            self.assertIn(s, text)
 
 
 class ReadmeInstallTest(unittest.TestCase):
     def setUp(self):
         self.readme = read(ROOT / "README.md")
+        by_hand = self.readme.split("### By hand", 1)[1].split("\n## ", 1)[0]
+        uninstall = self.readme.split("## Uninstall", 1)[1].split("\n## ", 1)[0]
+        blocks = [re.findall(r"```bash\n(.*?)```", sec, re.S) for sec in (by_hand, uninstall)]
+        self.assertEqual([len(b) for b in blocks], [1, 1])
+        self.install, self.uninstall = blocks[0][0], blocks[1][0]
+        self.expected = ["skills/swarm"] + sorted("agents/" + p.name for p in AGENTS.glob("*.md"))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = pathlib.Path(self.tmp.name)
+
+    def run_block(self, script, cwd=ROOT):
+        env = dict(os.environ, HOME=str(self.home), PWD=str(cwd))
+        return subprocess.run(["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True)
+
+    def links(self):
+        return {str(p.relative_to(self.home)): os.readlink(p)
+                for p in self.home.rglob("*") if p.is_symlink()}
+
+    def test_install_links_rerun_and_uninstall(self):
+        self.assertEqual(self.run_block(self.install).returncode, 0)
+        want = {".claude/" + p: str(ROOT / p) for p in self.expected}
+        self.assertEqual(self.links(), want)
+        again = self.run_block(self.install)
+        self.assertEqual((again.returncode, self.links()), (0, want))
+        for _ in range(2):  # a second uninstall finds nothing to remove and still exits 0
+            self.assertEqual(self.run_block(self.uninstall).returncode, 0)
+            self.assertEqual(self.links(), {})
+
+    def test_real_file_is_kept(self):
+        mine = self.home / ".claude" / "agents" / "git-preflight.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("mine")
+        self.assertEqual(self.run_block(self.install).returncode, 0)
+        self.assertFalse(mine.is_symlink())
+        self.assertEqual(mine.read_text(), "mine")
+        self.assertEqual(self.run_block(self.uninstall).returncode, 0)
+        self.assertEqual((mine.is_symlink(), mine.read_text()), (False, "mine"))
+        self.assertEqual(self.links(), {})
+
+    def test_install_from_wrong_folder_links_nothing(self):
+        with tempfile.TemporaryDirectory() as empty:
+            out = self.run_block(self.install, cwd=empty)
+        self.assertEqual(self.links(), {})
+        self.assertIn("repository root", out.stdout)
 
     def test_install_covers_all_agents(self):
         self.assertIn("agents/*.md", self.readme)
